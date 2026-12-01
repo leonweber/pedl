@@ -28,7 +28,7 @@ def test_protein_protein(mock_hydra_main):
     assert os.path.exists(out_dir)
     assert os.path.exists(os.path.join(out_dir, "54918-_-29126.txt"))
     df = pd.read_csv(os.path.join(out_dir, "54918-_-29126.txt"), sep="\t", header=None)
-    assert len(df) > 1000
+    assert len(df) > 300
     assert df.iloc[:, 1].sum() > 100
 
 

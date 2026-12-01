@@ -16,7 +16,7 @@ from tqdm import tqdm
 
 from pedl.utils import get_homologue_mapping, cache_root, SegtokSentenceSplitter, \
     cached_path, unpack_file, chunks, Entity, Sentence, get_pmid, \
-    replace_consistently_dict, doc_synced
+    replace_consistently_dict, doc_synced, pubtator_file_url
 
 
 
@@ -168,24 +168,21 @@ class DataGetterAPI(DataGetter):
     def get_gene2pmid(self):
         gene2pmid = defaultdict(set)
 
-        final_path = cache_root / "data" / "gene2pubtatorcentral"
+        final_path = cache_root / "data" / "gene2pubtator3"
         if not final_path.exists():
-            print("Downloading gene2pubtatorcentral...")
-            path = cached_path(
-                "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTatorCentral/gene2pubtatorcentral.gz",
-                "data",
-            )
+            print("Downloading gene2pubtator3...")
+            path = cached_path(pubtator_file_url("gene"), "data")
             unpack_file(path, final_path)
         doc_synced(final_path, 'gene')
 
         with final_path.open() as f:
-            for line in tqdm(f, total=70000000, desc="Loading gene2pubtatorcentral"):
+            for line in tqdm(f, total=70000000, desc="Loading gene2pubtator3"):
                 line = line.strip()
                 fields = line.split("\t")
                 gene_id = fields[2]
                 pmid = fields[0]
                 normalizers = fields[4]
-                if "GNormPlus" not in normalizers:
+                if "PubTator3" not in normalizers:
                     continue
 
                 if gene_id in self.gene_universe:
@@ -204,26 +201,23 @@ class DataGetterAPI(DataGetter):
         if not self.chemical_universe:
             return chemical2pmid
 
-        final_path = cache_root / "data" / "chemical2pubtatorcentral"
+        final_path = cache_root / "data" / "chemical2pubtator3"
         if not final_path.exists():
-            print("Downloading chemical2pubtatorcentral...")
-            path = cached_path(
-                "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTatorCentral/chemical2pubtatorcentral.gz",
-                "data",
-            )
+            print("Downloading chemical2pubtator3...")
+            path = cached_path(pubtator_file_url("chemical"), "data")
             unpack_file(path, final_path)
 
         doc_synced(final_path, 'chemical')
         with final_path.open() as f:
             for line in tqdm(
-                    f, total=104567794, desc="Loading chemical2pubtatorcentral"
+                    f, total=104567794, desc="Loading chemical2pubtator3"
             ):
                 line = line.strip()
                 fields = line.split("\t")
                 chemical_id = fields[2]
                 pmid = fields[0]
                 normalizers = fields[4]
-                if "TaggerOne" not in normalizers:
+                if "PubTator3" not in normalizers:
                     continue
 
                 if chemical_id in self.chemical_universe:
@@ -233,7 +227,7 @@ class DataGetterAPI(DataGetter):
     def maybe_map_to_pmcid(self, pmids):
         pmid_to_pmcid = {}
 
-        service_root = "https://www.ncbi.nlm.nih.gov/pmc/utils/idconv/v1.0/"
+        service_root = "https://pmc.ncbi.nlm.nih.gov/tools/idconv/api/v1/articles/"
         for pmid_chunk in chunks(pmids, 200):
             ids = ",".join(pmid_chunk)
             response = requests.get(service_root, params={"ids": ids})
@@ -350,7 +344,7 @@ class DataGetterAPI(DataGetter):
             self._document_cache[pmid] = document
 
     def get_documents_from_api(self, pmids):
-        service_root = "https://www.ncbi.nlm.nih.gov/research/pubtator-api/publications/export/biocxml"
+        api_root = "https://www.ncbi.nlm.nih.gov/research/pubtator3-api/publications"
         pmids = list(pmids)
 
         if len(pmids) > self.CHUNK_SIZE:
@@ -375,27 +369,38 @@ class DataGetterAPI(DataGetter):
 
         pmcid_to_pmid = {v: k for k, v in pmid_to_pmcid.items()}
 
-        for pmid_chunk in list(chunks(pmids_to_retreive, self.CHUNK_SIZE)):
-
+        # Full texts first. PubTator3 lacks some PMC articles (e.g. very recent ones): it silently
+        # drops them from a batch, or answers 400 if it has none of the batch. Fall back to the
+        # abstract for those.
+        for pmcid_chunk in list(chunks(pmcids_to_retreive, self.CHUNK_SIZE)):
             result = requests.get(
-                service_root, params={"pmids": ",".join(pmid_chunk), "concepts": "gene,chemical"}
+                f"{api_root}/pmc_export/biocxml",
+                params={"pmcids": ",".join(pmcid_chunk), "concepts": "gene,chemical"},
             )
+            if result.status_code == 400:
+                documents = []
+            else:
+                result.raise_for_status()
+                documents = bioc.loads(result.content.decode()).documents
+            retrieved_pmids = {get_pmid(document)[0] for document in documents}
+            missing_pmids = [pmcid_to_pmid[i] for i in pmcid_chunk if pmcid_to_pmid[i] not in retrieved_pmids]
+            pmids_to_retreive.extend(missing_pmids)
+            if documents:
+                yield documents
+            if pbar:
+                pbar.update(len(pmcid_chunk) - len(missing_pmids))
+            self.cache_documents(documents)
+
+        for pmid_chunk in list(chunks(pmids_to_retreive, self.CHUNK_SIZE)):
+            result = requests.get(
+                f"{api_root}/export/biocxml",
+                params={"pmids": ",".join(pmid_chunk), "concepts": "gene,chemical"},
+            )
+            result.raise_for_status()
             collection = bioc.loads(result.content.decode())
             yield collection.documents
             if pbar:
                 pbar.update(len(pmid_chunk))
-            self.cache_documents(collection.documents)
-
-        for pmcid_chunk in list(chunks(pmcids_to_retreive, self.CHUNK_SIZE)):
-
-            result = requests.get(
-                service_root,
-                params={"pmcids": ",".join(pmcid_chunk), "concepts": "gene"},
-            )
-            collection = bioc.loads(result.content.decode())
-            yield collection.documents
-            if pbar:
-                pbar.update(len(pmcid_chunk))
             self.cache_documents(collection.documents)
 
     def get_sentence(

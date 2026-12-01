@@ -5,6 +5,7 @@ import logging
 import os
 import re
 import shutil
+import sys
 import tempfile
 import urllib
 from collections import defaultdict
@@ -482,14 +483,16 @@ def overlaps(a, b):
 
 def get_hgnc_symbol_to_gene_id():
     hgnc_symbol_to_gene_id = {}
-    url = "http://ftp.ebi.ac.uk/pub/databases/genenames/hgnc/tsv/hgnc_complete_set.txt"
+    url = "https://storage.googleapis.com/public-download-files/hgnc/tsv/tsv/hgnc_complete_set.txt"
     with open(cached_path(url, cache_dir=cache_root), encoding="utf8") as f:
-        next(f)
+        header = next(f).rstrip("\n").split("\t")
+        symbol_idx = header.index("symbol")
+        gene_id_idx = header.index("entrez_id")
         for line in f:
-            fields = line.strip().split("\t")
-            if len(fields) > 18:
-                symbol = fields[1]
-                gene_id = fields[18]
+            fields = line.rstrip("\n").split("\t")
+            if len(fields) > gene_id_idx and fields[gene_id_idx]:
+                symbol = fields[symbol_idx]
+                gene_id = fields[gene_id_idx]
                 hgnc_symbol_to_gene_id[symbol.lower()] = gene_id
 
     return hgnc_symbol_to_gene_id
@@ -527,24 +530,32 @@ def maybe_mapped_entities(entities, normalized_entity_ids, use_ids=False):
     return maybe_mapped_entities
 
 
+PUBTATOR_FTP_ROOT = "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTator3/"
+
+
+def pubtator_file_url(type):
+    return f"{PUBTATOR_FTP_ROOT}{type}2pubtator3.gz"
+
+
 def doc_synced(final_path, type):
     local_time = datetime.utcfromtimestamp(os.path.getmtime(final_path)).strftime('%Y-%m-%d %H:%M')
-    weburl = urllib.request.urlopen("https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTatorCentral")
-    url_lines = weburl.readlines()
-    if type == 'gene':
-        # get the Last modified date of gene2pubtatorcentral.gz
-        x = str(url_lines[23]).split('</a>')[-1]
-        x = " ".join(list(filter(None, x.split(' ')))[0:2])
-    else:
-        # get the Last modified date of chemical2pubtatorcentral.gz
-        x = str(url_lines[19]).split('</a>')[-1]
-        x = " ".join(list(filter(None, x.split(' ')))[0:2])
-    if x > local_time:
-        really_continue = input(f"Your local {type}2pubtatorcentral is outdated. Do you want to download the lastes version? Type 'yes':\n")
+    filename = f"{type}2pubtator3.gz"
+    try:
+        listing = requests.get(PUBTATOR_FTP_ROOT, timeout=30).text
+    except requests.RequestException as e:
+        logging.warning(f"Could not check whether {filename} is up to date: {e}")
+        return
+    match = re.search(re.escape(filename) + r"</a>\s+(\d{4}-\d{2}-\d{2} \d{2}:\d{2})", listing)
+    if not match:
+        logging.warning(f"Could not find {filename} in {PUBTATOR_FTP_ROOT}; skipping update check.")
+        return
+    remote_time = match.group(1)
+    if remote_time > local_time:
+        if not sys.stdin.isatty():
+            logging.warning(f"Your local {type}2pubtator3 is outdated. Rerun interactively to update it.")
+            return
+        really_continue = input(f"Your local {type}2pubtator3 is outdated. Do you want to download the latest version? Type 'yes':\n")
         if really_continue == "yes":
-            print("Downloading gene2pubtatorcentral...")
-            path = cached_path(
-                "https://ftp.ncbi.nlm.nih.gov/pub/lu/PubTatorCentral/gene2pubtatorcentral.gz",
-                "data",
-            )
+            print(f"Downloading {type}2pubtator3...")
+            path = cached_path(pubtator_file_url(type), "data")
             unpack_file(path, final_path)
